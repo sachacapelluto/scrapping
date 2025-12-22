@@ -18,8 +18,8 @@ base_url = "https://www.actiris.brussels/fr/citoyens/offres-d-emploi/?localisati
 CONCURRENCY = 5  
 
 # MAX_JOBS_TO_SCRAPE controls the total number of jobs to fetch before stopping.
-# Currently set to 50 for testing. change this to 50000 to scrape approximately all jobs.
-MAX_JOBS_TO_SCRAPE = 50 
+# Set to 100000 to effectively scrape all available jobs.
+MAX_JOBS_TO_SCRAPE = 100000 
 
 # --- END CONFIGURATION ---
 
