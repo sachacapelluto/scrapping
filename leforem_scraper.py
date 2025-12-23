@@ -13,7 +13,8 @@ output_file = 'leforem_full_test.csv'
 MAX_JOBS_TO_SCRAPE = 100000
 
 # CONCURRENCY controls how many job detail pages we scrape simultaneously.
-CONCURRENCY = 5
+# Recommended: 5-15. Going higher (e.g. 20+) risks getting blocked (429 errors).
+CONCURRENCY = 15
 
 # Base URL for the job search results
 BASE_URL = "https://www.leforem.be/recherche-offres/resultat-recherche-offre"

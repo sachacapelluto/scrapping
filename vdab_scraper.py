@@ -14,7 +14,7 @@ MAX_JOBS_TO_SCRAPE = 100000
 
 # CONCURRENCY controls how many job detail pages we scrape simultaneously.
 # Setting this to 5 means we open 5 tabs at once.
-CONCURRENCY = 5
+CONCURRENCY = 15
 
 # --- HELPER FUNCTIONS ---
 
@@ -99,14 +99,16 @@ async def run():
         """)
         
         # --- PREPARE CSV ---
+        # We start by initializing the file (overwrite existing)
         with open(output_file, 'w', newline='', encoding='utf-8') as f:
             writer = csv.DictWriter(f, fieldnames=["Title", "Company", "URL", "Full Description"])
             writer.writeheader()
 
-        print(f"Starting VDAB scrape (Advanced Strategy). Target: {MAX_JOBS_TO_SCRAPE} jobs.")
+        print(f"Starting VDAB scrape (Robust Infinite Scroll). Target: {MAX_JOBS_TO_SCRAPE} jobs.")
         print("Running with VISIBLE browser for debugging...")
         
         total_saved = 0
+        seen_urls = set() # Keep track of global unique URLs
         
         # Initialize semaphore for concurrency control
         semaphore = asyncio.Semaphore(CONCURRENCY)
@@ -119,7 +121,6 @@ async def run():
             await page.goto("https://www.vdab.be/vindeenjob/vacatures", timeout=30000)
             
             # --- COOKIE CONSENT HANDLING ---
-            # VDAB often pops up a cookie consent that blocks interaction.
             print("Handling cookies...")
             await asyncio.sleep(3)
             
@@ -131,7 +132,6 @@ async def run():
                 "#usercentrics-root button"
             ]
             
-            # Try finding and clicking any of the known cookie buttons
             for selector in cookie_selectors:
                 try:
                     btn = page.locator(selector).first
@@ -143,202 +143,140 @@ async def run():
                 except: 
                     continue
             
-            # --- TRIGGER DYNAMIC CONTENT (INFINITE SCROLL) ---
-            # The site uses lazy loading. We loop and scroll until no new items appear.
-            print("Starting infinite scroll to load all jobs...")
-            
-            last_item_count = 0
-            same_count_retries = 0
-            
-            while True:
-                # Scroll to bottom
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                await asyncio.sleep(2) # Wait for load
-                
-                # Check current count of job items (using a fast selector)
-                current_items = await page.locator("vej-vacature-result-item, .c-vacature-item").count()
-                
-                print(f"Scroll... Found {current_items} items so far.")
-                
-                if current_items == last_item_count:
-                    same_count_retries += 1
-                    # If count hasn't changed for 3 checks (6 seconds), we likely hit the end
-                    if same_count_retries >= 3:
-                        print("No new items loaded after multiple scrolls. Reached end of list.")
-                        break
-                else:
-                    # Reset retry counter if we found new items
-                    same_count_retries = 0
-                    last_item_count = current_items
-                
-                # Safety break if we simply have too many (e.g. > 10000 which is unlikely for one page load)
-                if current_items >= MAX_JOBS_TO_SCRAPE:
-                    print(f"Reached target limit of {MAX_JOBS_TO_SCRAPE}. Stopping scroll.")
-                    break
-            
-            # Force click the "Alle jobs" radio button using JavaScript injected into the page.
-            # This is often more reliable than using Playwright's click() which can be intercepted.
-            print("Attempting to trigger job list by clicking filters...")
+            # --- INITIAL WAIT FOR CONTENT ---
+            print("Waiting for job items to appear (up to 60s)...")
             try:
-                # Use JavaScript to force click since Playwright click times out or is blocked
-                await page.evaluate("""
-                    // Try to find and click the "Alle jobs" radio
-                    const allJobsRadio = document.querySelector('input[id*="vej_sinds"]');
-                    if (allJobsRadio) {
-                        allJobsRadio.click();
-                        console.log('Clicked Alle jobs radio');
-                    }
-                    
-                    // Also try clicking any search/submit button to force refresh
-                    const searchBtn = document.querySelector('button[type="submit"], button.c-search-bar__button');
-                    if (searchBtn) {
-                        searchBtn.click();
-                        console.log('Clicked search button');
-                    }
-                """)
-                
-                print("Triggered search via JavaScript. Waiting for results...")
-                await asyncio.sleep(10) # Give the site time to make AJAX requests
-                
-            except Exception as e:
-                print(f"JS trigger error (continuing anyway): {e}")
-            
-            # Save screenshot for debugging purposes (to see if jobs loaded)
-            await page.screenshot(path="vdab_after_trigger.png", full_page=True)
-            print("Screenshot saved to vdab_after_trigger.png")
-            
-            # --- FIND JOB CARDS ---
-            print("Looking for job items...")
-            
-            # Try multiple selectors to find job listings (layout might change or test vs prod)
-            job_items = []
-            selectors_to_try = [
-                "vej-vacature-result-item",
-                ".c-vacature-item",
-                "a[href*='/vindeenjob/vacatures/'][href*='reference']",
-                "[data-reference]"
-            ]
-            
-            for selector in selectors_to_try:
-                job_items = await page.locator(selector).all()
-                if job_items:
-                    print(f"Found {len(job_items)} items with selector: {selector}")
-                    break
-                await asyncio.sleep(1)
-            
-            # --- FALLBACK EXTRACTION ---
-            # If no items found with standard selectors, try parsing all links (last resort)
-            if not job_items:
-                print("No items found with locators. Trying to extract from page source...")
-                
-                # Get all links and filtering for those that look like job postings
-                all_links = await page.locator("a").all()
-                job_items = []
-                
-                for link in all_links:
-                    href = await link.get_attribute("href")
-                    if href and "/vindeenjob/vacatures/" in href and "reference" in href:
-                        job_items.append(link)
-                
-                print(f"Found {len(job_items)} job links in page source")
-            
-            # --- FINAL FALLBACK: MANUAL INTERACTION ---
-            if not job_items:
-                print("\n❌ Still no jobs found. The page might need manual interaction.")
-                print("Check vdab_after_trigger.png to see current state.")
-                print("\nPausing for 30 seconds so you can manually interact with the browser...")
-                print("Try clicking filters or entering search terms manually.")
-                await asyncio.sleep(30)
-                
-                # Try finding items again after user manual interaction
-                job_items = await page.locator("vej-vacature-result-item, a[href*='/vindeenjob/vacatures/']").all()
-                print(f"After waiting: Found {len(job_items)} items")
-            
-            if not job_items:
-                print("No jobs could be extracted. Exiting.")
-                await browser.close()
-                return
-            
-            # --- EXTRACT DATA FROM LIST ---
-            print(f"\nProcessing {len(job_items)} job items...")
-            page_jobs = []
-            seen_urls = set() # Keep track to avoid duplicates
-            
-            for item in job_items[:MAX_JOBS_TO_SCRAPE]:
+                # Wait for at least one item
+                await page.wait_for_selector("vej-vacature-result-item, .c-vacature-item, a[href*='/vindeenjob/vacatures/']", state="attached", timeout=60000)
+                print("Initial items found!")
+            except:
+                print("Initial load timed out. Running JS trigger...")
                 try:
-                    # EXTRACT TITLE
-                    title_elem = item.locator("h2, h3, .title").first
-                    if await title_elem.count() > 0:
-                        title = await title_elem.inner_text()
-                    else:
-                        title = await item.inner_text()
-                    
-                    title = title.strip()[:200]
-                    
-                    # EXTRACT URL
-                    href = await item.get_attribute("href")
-                    if not href:
-                        link = item.locator("a").first
-                        if await link.count() > 0:
-                            href = await link.get_attribute("href")
-                    
-                    if not href:
-                        continue
-                    
-                    # Ensure absolute URL
-                    if not href.startswith("http"):
-                        href = "https://www.vdab.be" + href
-                    
-                    # Skip duplicates
-                    if href in seen_urls:
-                        continue
-                    
-                    seen_urls.add(href)
-                    
-                    # EXTRACT COMPANY
-                    company_elem = item.locator(".company, .bedrijf").first
-                    if await company_elem.count() > 0:
-                        company = await company_elem.inner_text()
-                    else:
-                        company = "VDAB"
-                    
-                    # Add to list
-                    page_jobs.append({
-                        "Title": title.strip(),
-                        "Company": company.strip(),
-                        "URL": href,
-                        "Full Description": "" # Placeholder for detailed text
-                    })
-                    
-                    print(f"Extracted: {title[:50]}...")
-                    
+                    await page.evaluate("""
+                        const allJobsRadio = document.querySelector('input[id*="vej_sinds"]');
+                        if (allJobsRadio) allJobsRadio.click();
+                        const searchBtn = document.querySelector('button[type="submit"], button.c-search-bar__button');
+                        if (searchBtn) searchBtn.click();
+                    """)
+                    await asyncio.sleep(10)
+                    await page.wait_for_selector("vej-vacature-result-item, .c-vacature-item", timeout=30000)
+                    print("Items found after trigger!")
                 except Exception as e:
-                    print(f"Error parsing job: {e}")
+                    print(f"Failed to find items even after trigger: {e}")
+            
+            # --- ROBUST INFINITE SCROLL & SCRAPE LOOP ---
+            print("Starting robust scroll loop...")
+            no_new_items_count = 0
+            
+            while total_saved < MAX_JOBS_TO_SCRAPE:
+                # 1. Scroll to bottom
+                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                await asyncio.sleep(3) # Wait for load
+                
+                # 2. Find ALL current visible items
+                # We use a broad selector to catch everything
+                current_items = await page.locator("vej-vacature-result-item, .c-vacature-item, a[href*='/vindeenjob/vacatures/'][href*='reference']").all()
+                
+                print(f"Loop: Found {len(current_items)} items in DOM.")
+                
+                if not current_items:
+                    no_new_items_count += 1
+                    if no_new_items_count >= 5:
+                        print("No items found for 5 consecutive checks. Stopping.")
+                        break
                     continue
-            
-            # Close the listing page as we have the links now
-            await page.close()
-            
-            if not page_jobs:
-                print("No valid jobs extracted.")
-                await browser.close()
-                return
-            
-            print(f"\n✓ Successfully extracted {len(page_jobs)} jobs!")
-            print("Now scraping full descriptions...")
-            
-            # --- PARALLEL DETAIL SCRAPING ---
-            # Create a list of async tasks for scraping details
-            tasks = [scrape_detail(context, job, semaphore) for job in page_jobs]
-            # Execute all tasks concurrently (limited by semaphore)
-            results = await asyncio.gather(*tasks)
-            
-            # --- SAVE FINAL RESULTS ---
-            with open(output_file, 'a', newline='', encoding='utf-8') as f:
-                writer = csv.DictWriter(f, fieldnames=["Title", "Company", "URL", "Full Description"])
-                writer.writerows(results)
-            
-            total_saved = len(results)
+                
+                # 3. Process these items
+                new_jobs_batch = []
+                items_to_remove = [] # List of JS handles to remove
+                
+                for item in current_items:
+                    try:
+                        # Get URL first (fastest check)
+                        href = await item.get_attribute("href")
+                        if not href:
+                            link = item.locator("a").first
+                            if await link.count() > 0:
+                                href = await link.get_attribute("href")
+                        
+                        if not href:
+                            continue
+                            
+                        if not href.startswith("http"):
+                            href = "https://www.vdab.be" + href
+                            
+                        # If we already did this one, mark for removal to save memory
+                        if href in seen_urls:
+                            items_to_remove.append(item)
+                            continue
+                        
+                        seen_urls.add(href)
+                        
+                        # Extract Title
+                        title_elem = item.locator("h2, h3, .title").first
+                        if await title_elem.count() > 0:
+                            title = await title_elem.inner_text()
+                        else:
+                            title = "Unknown"
+                            
+                        # Extract Company
+                        company_elem = item.locator(".company, .bedrijf").first
+                        if await company_elem.count() > 0:
+                            company = await company_elem.inner_text()
+                        else:
+                            company = "VDAB"
+                            
+                        new_jobs_batch.append({
+                            "Title": title.strip()[:200],
+                            "Company": company.strip(),
+                            "URL": href,
+                            "Full Description": ""
+                        })
+                        
+                        # Mark this item's DOM element for removal to free up browser memory
+                        items_to_remove.append(item)
+                        
+                    except Exception as e:
+                        # If stale element, ignore
+                        # print(f"Item error: {e}")
+                        continue
+
+                # 4. Scrape details for the new batch immediately
+                if new_jobs_batch:
+                    no_new_items_count = 0 # Reset counter
+                    print(f"Scraping details for {len(new_jobs_batch)} new jobs...")
+                    
+                    # Scrape details concurrently
+                    tasks = [scrape_detail(context, job, semaphore) for job in new_jobs_batch]
+                    results = await asyncio.gather(*tasks)
+                    
+                    # SAVE immediately
+                    with open(output_file, 'a', newline='', encoding='utf-8') as f:
+                        writer = csv.DictWriter(f, fieldnames=["Title", "Company", "URL", "Full Description"])
+                        writer.writerows(results)
+                    
+                    total_saved += len(results)
+                    print(f"Saved batch. Total saved: {total_saved}")
+                else:
+                    no_new_items_count += 1
+                    if no_new_items_count >= 3:
+                        print("No new unique jobs found. Ending scroll.")
+                        break
+                
+                # 5. MEMORY CLEANUP: Remove processed items from DOM
+                # This prevents the browser from crashing with 50k elements
+                if items_to_remove:
+                    # We remove them using JS evaluate to be safe/fast
+                    # Getting the parent or self and removing
+                    count_removed = 0
+                    for item in items_to_remove:
+                        try:
+                            # Use evaluate to remove the element
+                            await item.evaluate("el => el.remove()")
+                            count_removed += 1
+                        except:
+                            pass
+                    # print(f"Cleaned {count_removed} items from DOM.")
             
         except Exception as e:
             print(f"Fatal error: {e}")
